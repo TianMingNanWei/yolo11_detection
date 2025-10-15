@@ -1,0 +1,124 @@
+# yolo11n_drp_prepost.yaml
+# DRP-AI pre/post processing definition for YOLO11n (ONNX -> DRP-AI)
+# 请根据实际 onnx 的 input/output 名称、shape 以及输出 layout 调整以下字段。
+
+model:
+  name: yolo11n
+  device: V2H              # 目标设备（V2H / V2M 等），与 translator.set_translator(device) 对应
+
+preprocess:
+  # 输入节点名：改成你的 ONNX 模型实际 input 名称（通常 sess.get_inputs()[0].name）
+  inputs:
+    - name: input.1       # <<< **替换为你的输入 tensor 名**
+      dtype: uint8        # 原始摄像头/图像是 uint8 BGR
+      shape: [1, 3, 640, 640]   # ONNX 的输入 shape（NCHW 或 NHWC），如导出为 NCHW 请写相应 shape
+      # 一般 DRP-AI 的 pre 以 HWC 处理；若 ONNX 要 NCHW，可在 pp_seq 中 transpose
+      pp_seq:
+        # step 1: if input is BGR image sized arbitrary -> resize with letterbox to 640x640
+        - op: resize
+          params:
+            out_h: 640
+            out_w: 640
+            keep_aspect_ratio: true
+            interp: linear
+            padding_value: 114
+            # padding anchor: center
+        # step 2: convert to RGB if necessary (BGR->RGB)
+        - op: swap_channels
+          params:
+            order: [2,1,0]
+        # step 3: scale 0..255 -> 0..1 (float) and optionally normalize mean/std
+        - op: scale
+          params:
+            scale: 1.0/255.0
+        # step 4: transpose HWC->CHW if ONNX expects NCHW
+        - op: transpose
+          params:
+            order: [2,0,1]   # HWC -> CHW
+        # step 5: add batch dim if needed (usually translator handles batch)
+        - op: add_batch
+          params:
+            batch: 1
+
+postprocess:
+  # 输出节点名：改成你的 ONNX 模型实际 output 名称（可能是 "output"、"353" 等）
+  outputs:
+    - name: output     # <<< **替换为你的输出 tensor 名**
+      dtype: float32
+      shape: [1, -1, -1]   # 自适应：通常 detection 输出是 (1, N, 5+num_classes) 或 (1, M)
+  # 定义后处理序列：从 raw model outputs -> detection list
+  pp_seq:
+    # 1) 如果模型返回的是 原始 preds (x,y,w,h,objectness, class_probs...)
+    - op: reshape
+      params:
+        shape: [-1, -1]   # 将输出展平为 [N, C]
+    # 2) split xywh / obj / cls
+    - op: split
+      params:
+        sizes: [4, 1, -1]   # 4 for xywh, 1 for obj conf, rest for class scores
+        names: ["bbox_xywh", "obj_conf", "class_scores"]
+    # 3) compute class_conf = obj_conf * class_scores (elementwise)
+    - op: multiply_scores
+      params:
+        score1: "obj_conf"
+        score2: "class_scores"
+        out_name: "class_conf"
+    # 4) argmax class id and pick class confidence
+    - op: argmax
+      params:
+        input: "class_conf"
+        axis: 1
+        out_names: ["class_id", "class_conf_value"]
+    # 5) convert xywh -> xyxy
+    - op: convert_bbox
+      params:
+        src: "bbox_xywh"
+        format: "xywh"
+        dest_format: "xyxy"
+        out_name: "bbox_xyxy"
+    # 6) remove padding & rescale back to original image size
+    - op: undo_letterbox
+      params:
+        input_box: "bbox_xyxy"
+        orig_h: -1        # -1 表示从 run-time 元数据获取（translator runtime 会传入原始图像 size）
+        orig_w: -1
+        pad_value: 114
+        out_name: "bbox_xyxy_unpadded"
+    # 7) filter low confidence
+    - op: threshold
+      params:
+        input: "class_conf_value"
+        threshold: 0.25
+        out_name: "keep_mask"
+    # 8) gather kept boxes/scores/classes
+    - op: gather
+      params:
+        data: ["bbox_xyxy_unpadded", "class_conf_value", "class_id"]
+        mask: "keep_mask"
+        out_names: ["boxes_kept", "scores_kept", "classes_kept"]
+    # 9) non-maximum suppression
+    - op: nms
+      params:
+        boxes: "boxes_kept"
+        scores: "scores_kept"
+        iou_threshold: 0.45
+        score_threshold: 0.25
+        max_output_boxes: 100
+        out_names: ["nms_boxes", "nms_scores", "nms_classes"]
+    # 10) format final output for application
+    - op: pack_detections
+      params:
+        boxes: "nms_boxes"
+        scores: "nms_scores"
+        classes: "nms_classes"
+        out_name: "detections"
+
+# metadata (可选)
+meta:
+  author: your_name
+  model_source: "yolo11n.onnx"
+  input_format: "BGR"
+  note: |
+    - 请确认 ONNX 输出 layout（是否为 xywh / 是否需要 sigmoid 对 class scores），
+      如果 class scores 需要 sigmoid/softmax，请在 split 后增加相应 op (sigmoid/softmax)。
+    - 若模型输出已包含 NMS，可简化 postprocess（移除 nms op）。
